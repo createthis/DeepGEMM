@@ -36,6 +36,7 @@ static auto lazy_##name(Args&&... args) -> decltype(name(args...)) { \
 DECL_LAZY_CUDA_DRIVER_FUNCTION(cuGetErrorName);
 DECL_LAZY_CUDA_DRIVER_FUNCTION(cuGetErrorString);
 DECL_LAZY_CUDA_DRIVER_FUNCTION(cuFuncSetAttribute);
+DECL_LAZY_CUDA_DRIVER_FUNCTION(cuFuncGetAttribute);
 DECL_LAZY_CUDA_DRIVER_FUNCTION(cuModuleLoad);
 DECL_LAZY_CUDA_DRIVER_FUNCTION(cuModuleUnload);
 DECL_LAZY_CUDA_DRIVER_FUNCTION(cuModuleGetFunction);
@@ -133,8 +134,27 @@ static void unload_library(const LibraryHandle& library) {
 static LaunchConfigHandle construct_launch_config(const KernelHandle& kernel,
                                                  const cudaStream_t& stream, const int& smem_size,
                                                  const dim3& grid_dim, const dim3& block_dim, const int& cluster_dim) {
-    if (smem_size > 0)
-        DG_CUDA_DRIVER_CHECK(lazy_cuFuncSetAttribute(kernel, CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES, smem_size));
+    int dynamic_smem = smem_size;
+    if (dynamic_smem > 0) {
+        int max_dyn = 0;
+        DG_CUDA_DRIVER_CHECK(lazy_cuFuncGetAttribute(
+            &max_dyn,
+            CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+            kernel));
+        if (max_dyn > 0 && dynamic_smem > max_dyn) {
+            dynamic_smem = max_dyn;
+        }
+        if (get_env<int>("DG_JIT_DEBUG", 0)) {
+            std::cout << "[construct_launch_config] smem_size=" << smem_size
+                      << " max_dyn=" << max_dyn
+                      << " dynamic_smem=" << dynamic_smem
+                      << std::endl;
+        }
+        DG_CUDA_DRIVER_CHECK(lazy_cuFuncSetAttribute(
+            kernel,
+            CU_FUNC_ATTRIBUTE_MAX_DYNAMIC_SHARED_SIZE_BYTES,
+            dynamic_smem));
+    }
 
     LaunchConfigHandle config;
     config.gridDimX = grid_dim.x;
@@ -143,7 +163,7 @@ static LaunchConfigHandle construct_launch_config(const KernelHandle& kernel,
     config.blockDimX = block_dim.x;
     config.blockDimY = block_dim.y;
     config.blockDimZ = block_dim.z;
-    config.sharedMemBytes = smem_size;
+    config.sharedMemBytes = dynamic_smem;
     config.hStream = stream;
     config.numAttrs = 0;
     config.attrs = nullptr;

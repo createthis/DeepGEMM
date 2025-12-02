@@ -56,7 +56,8 @@ static void smxx_paged_mqa_logits_metadata(const torch::Tensor& context_lens,
                                            const int& batch_size, const int& next_n,
                                            const int& block_kv, const int& num_sms,
                                            const bool& is_context_lens_2d) {
-    constexpr int num_math_warpgroups = 4;
+    int arch_major = device_runtime->get_arch_major();
+    int num_math_warpgroups = arch_major == 12 ? 1 : 4;
     constexpr int num_threads = 32;
     const int aligned_batch_size = align(batch_size, 32);
     const int split_kv = block_kv * num_math_warpgroups;
@@ -176,11 +177,24 @@ static void smxx_fp8_paged_mqa_logits(const torch::Tensor& q,
                                       const int& num_sms,
                                       const int& num_math_warp_groups) {
     const int num_specialized_threads = 128;
-    const int num_math_threads = num_math_warp_groups * 128;
-    const int num_extra_threads = device_runtime->get_arch_major() == 10 ? 128 : 0;
-    const int num_q_stages = 3, num_kv_stages = 3;
-    const int split_kv = num_math_warp_groups * block_kv;
-    DG_HOST_ASSERT(logits_stride % (num_math_warp_groups * block_kv) == 0);
+    int arch_major = device_runtime->get_arch_major();
+
+    int local_math_warp_groups = num_math_warp_groups;
+    int num_q_stages = 3;
+    int num_kv_stages = 3;
+
+    if (arch_major == 12) {
+        // SM120 fallback configuration: 1 math warp group,
+        // 2-stage Q pipeline, 1-stage KV pipeline.
+        local_math_warp_groups = 1;
+        num_q_stages = 2;
+        num_kv_stages = 1;
+    }
+
+    const int num_math_threads = local_math_warp_groups * 128;
+    const int num_extra_threads = arch_major == 10 ? 128 : 0;
+    const int split_kv = local_math_warp_groups * block_kv;
+    DG_HOST_ASSERT(logits_stride % (local_math_warp_groups * block_kv) == 0);
 
     // Construct TMAs
     DG_HOST_ASSERT(head_dim == 32 or head_dim == 64 or head_dim == 128);
@@ -207,12 +221,29 @@ static void smxx_fp8_paged_mqa_logits(const torch::Tensor& q,
     const int smem_kv_pipe_size = num_kv_stages * (smem_kv_size_per_stage + aligned_smem_kv_scale_size_per_stage) + align(num_kv_stages * 8 * 2, swizzle_alignment);
 
     // Allocate some shared memory for UMMA barriers and tensor memory pointer, although it is not used in SM90
-    const int smem_umma_barriers = num_math_warp_groups * 2 * 8;
+    const int smem_umma_barriers = local_math_warp_groups * 2 * 8;
     const int smem_tmem_ptr = 4;
 
-    const int smem_size = smem_q_pipe_size + num_math_warp_groups * smem_kv_pipe_size + smem_umma_barriers + smem_tmem_ptr;
+    const int smem_size = smem_q_pipe_size + local_math_warp_groups * smem_kv_pipe_size + smem_umma_barriers + smem_tmem_ptr;
     DG_HOST_ASSERT(smem_size <= SM90ArchSpec::smem_capacity);
     DG_HOST_ASSERT(smem_size <= SM100ArchSpec::smem_capacity);
+    if (get_env<int>("DG_JIT_DEBUG", 0)) {
+        std::cout << "[smxx_fp8_paged_mqa_logits] arch_major=" << arch_major
+                  << " num_sms=" << num_sms
+                  << " num_math_warp_groups(orig)=" << num_math_warp_groups
+                  << " local_math_warp_groups=" << local_math_warp_groups
+                  << " block_kv=" << block_kv
+                  << " head_dim=" << head_dim
+                  << " num_heads=" << num_heads
+                  << " logits_stride=" << logits_stride
+                  << " split_kv=" << split_kv
+                  << " smem_q_pipe_size=" << smem_q_pipe_size
+                  << " smem_kv_pipe_size=" << smem_kv_pipe_size
+                  << " smem_umma_barriers=" << smem_umma_barriers
+                  << " smem_tmem_ptr=" << smem_tmem_ptr
+                  << " smem_size=" << smem_size
+                  << std::endl;
+    }
 
     // Launch
     const SMXXFP8PagedMQALogitsRuntime::Args& args = {
@@ -237,10 +268,12 @@ static void smxx_fp8_paged_mqa_logits(const torch::Tensor& q,
         .tensor_map_weights = tensor_map_weights,
         .num_specialized_threads = num_specialized_threads,
         .num_math_threads = num_math_threads,
-        .launch_args = LaunchArgs(num_sms,
-                                  num_specialized_threads + num_math_threads + num_extra_threads,
-                                  smem_size)
+        .launch_args = LaunchArgs(
+            num_sms,
+            num_specialized_threads + num_math_threads + num_extra_threads,
+            smem_size),
     };
+
     const auto& code = SMXXFP8PagedMQALogitsRuntime::generate(args);
     const auto& runtime = compiler->build("smxx_fp8_paged_mqa_logits", code);
     SMXXFP8PagedMQALogitsRuntime::launch(runtime, args);
